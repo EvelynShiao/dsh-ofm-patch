@@ -39,6 +39,7 @@ export const name = 'our-free-model-patch'
 export const inject = ['llm', 'webServer']
 
 const ROUTES = ['our-free-model', 'our-free-model-region']
+const GATEWAY_PREFIX = '/api/ofm-patch/zen-gateway'
 const HIDDEN_CAP = 1000 // 上游 store.js 校验上限，超限整包 400
 const SYNC_INTERVAL_MS = 60_000
 const DEBOUNCE_MS = 2_000
@@ -79,6 +80,81 @@ function readPatchConfig(home = dshHomeDir()) {
     return Number.isInteger(port) && port > 0 && port <= 65535 ? { port } : {}
   } catch {
     return {}
+  }
+}
+
+/** 宿主 webServer 的 authority（`127.0.0.1:<port>`）。
+ *
+ *  端口**每次启动随机**（2026-11-27 实测 3080→52201→60662→58107），任何写死的
+ *  端口都会在下次启动后指向一个没人监听的地址。取值按可靠性排序：
+ *  ① 宿主注入的 DSH_WEB_URL（插件环境里不保证存在，见下方 learned 机制）
+ *  ② 已学到的端口（learnedHostPort：网关 handler 从 req.socket.localPort 学到）
+ *  ③ 本插件 settings.json 的 hostPort（人工指定）
+ *  ④ 3080 兜底 */
+let learnedHostPort = 0
+
+/** 网关 handler 收到请求时调用：从 socket 学到宿主真实端口（零成本、100% 准确）。 */
+function learnHostPort(req) {
+  const port = Number(req?.socket?.localPort)
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return 0
+  if (port !== learnedHostPort) {
+    learnedHostPort = port
+    log(`hostPort: learned ${port} from incoming gateway request`)
+  }
+  return port
+}
+
+function hostAuthority(env = process.env, home = dshHomeDir()) {
+  const fromEnv = typeof env?.DSH_WEB_URL === 'string' ? env.DSH_WEB_URL.trim() : ''
+  if (fromEnv !== '') {
+    try {
+      const port = new URL(fromEnv).port
+      if (port !== '') return `127.0.0.1:${port}`
+    } catch { /* 非法 URL 落到下一档 */ }
+  }
+  if (learnedHostPort > 0) return `127.0.0.1:${learnedHostPort}`
+  const configured = readPatchConfig(home).port
+  return `127.0.0.1:${configured ?? 3080}`
+}
+
+/** 宿主端口（数字形态），供 fetch 拼 URL 用。 */
+function hostPort(env = process.env, home = dshHomeDir()) {
+  const port = Number(hostAuthority(env, home).split(':')[1])
+  return Number.isInteger(port) && port > 0 ? port : 3080
+}
+
+/** 本进程自己监听的回环端口（插件与宿主同进程，所以这就是宿主 webServer）。
+ *
+ *  为什么需要它：DSH_WEB_URL 只在宿主 shell 里可见，**插件进程的 process.env
+ *  里没有**（2026-11-27 实测：日志持续报 `OFM unreachable: fetch failed`，
+ *  即 hostAuthority 一路回落到 3080）。而宿主端口每次启动随机，写死必错。
+ *
+ *  netstat 按 PID 过滤是这里唯一不依赖宿主内部 API 的办法：只认
+ *  LISTENING + 本 PID + 回环地址。失败返回空数组（调用方回落）。 */
+async function discoverSelfPorts() {
+  if (process.platform !== 'win32') return []
+  try {
+    const { execFile } = await import('node:child_process')
+    const stdout = await new Promise((resolve, reject) => {
+      execFile('netstat', ['-ano', '-p', 'tcp'], { timeout: 8000, windowsHide: true },
+        (error, out) => (error !== null ? reject(error) : resolve(String(out ?? ''))))
+    })
+    const ports = new Set()
+    for (const line of stdout.split(/\r?\n/u)) {
+      // Proto  Local Address        Foreign Address      State        PID
+      const cols = line.trim().split(/\s+/u)
+      if (cols.length < 5) continue
+      if (cols[3] !== 'LISTENING') continue
+      if (Number(cols[4]) !== process.pid) continue
+      const local = cols[1]
+      if (!/^(127\.0\.0\.1|\[::1\]|0\.0\.0\.0|\[::\]):/u.test(local)) continue
+      const port = Number(local.slice(local.lastIndexOf(':') + 1))
+      if (Number.isInteger(port) && port > 0) ports.add(port)
+    }
+    return [...ports].sort((a, b) => a - b)
+  } catch (error) {
+    log(`hostPort: netstat discovery failed (non-fatal) ${String(error?.message ?? error)}`)
+    return []
   }
 }
 
@@ -190,9 +266,12 @@ export async function apply(ctx, config) {
     if (syncing) { rerun = true; return }
     syncing = true
     try {
-      const port = readPatchConfig().port ?? 3080
-      const outcome = await syncOnce(llm, port)
-      log(`${tag}: ${outcome}`)
+      /* 先校准 zen 网关 baseUrl：宿主端口每次启动随机，写死的旧端口会让
+         OFM 直连一个没人监听的地址（用户侧 = ECONNREFUSED 127.0.0.1:3080）。 */
+      const baseUrl = await ensureGatewayBaseUrl()
+        .catch(error => `baseUrl check FAILED (fail-open) ${String(error?.message ?? error)}`)
+      const outcome = await syncOnce(llm, await resolveHostPort())
+      log(`${tag}: ${outcome} | ${baseUrl}`)
     } catch (error) {
       log(`${tag}: FAILED (fail-open) ${String(error?.message ?? error)}`)
     } finally {
@@ -259,10 +338,23 @@ export async function apply(ctx, config) {
     if (!web || typeof web.register !== 'function') {
       log('zen-gateway: webServer unavailable (gateway dormant until reload)')
     } else {
-      const handler = createZenGatewayHandler({ log })
+      const gateway = createZenGatewayHandler({ log })
+      /* 包一层：任何进到网关的请求都带着宿主真实端口（socket.localPort）。
+         学到端口后立刻回头校准 baseUrl —— 万一启动时 netstat 探测没成功，
+         第一个请求就是自愈点，不会永久卡在错误端口上。 */
+      const handler = (req, res) => {
+        const before = learnedHostPort
+        const port = learnHostPort(req)
+        if (port > 0 && before !== port) {
+          ensureGatewayBaseUrl()
+            .then(note => log(`zen-gateway: post-learn baseUrl reconcile — ${note}`))
+            .catch(error => log(`zen-gateway: post-learn reconcile FAILED ${String(error?.message ?? error)}`))
+        }
+        return gateway(req, res)
+      }
       /* web.register 返回 disposer：热重载（插件停用/启用）时必须注销，
          否则下一次 apply 撞 duplicate prefix route，网关被静默留在旧实例上。 */
-      const disposeRoute = web.register({ kind: 'prefix', path: '/api/ofm-patch/zen-gateway', handler })
+      const disposeRoute = web.register({ kind: 'prefix', path: GATEWAY_PREFIX, handler })
       if (typeof disposeRoute === 'function') {
         ctx.effect?.(() => () => { try { disposeRoute() } catch { /* 已注销 */ } }, 'ofm-patch: zen-gateway route')
       }
@@ -285,6 +377,28 @@ export async function apply(ctx, config) {
     ctx.effect?.(() => () => { try { dispose() } catch { /* 已卸载 */ } }, 'ofm-patch: loopback auth shim')
   } catch (error) {
     log(`loopback-auth: bootstrap FAILED (fail-open) ${String(error?.message ?? error)}`)
+  }
+
+  /* v7 · EAC 免费档改道（2026-11-30）：EAC 车道里的 `opencode/*-free` 背后是
+     同一个 OpenCode 免费公共池，GitHub 授权只决定能不能进协付网关、不给池加
+     额度，所以「已授权仍 429」是上游政策。实测同名的免费模型走本机 CLI 桥接
+     （Personal 账号配额）能正常出字——这里把这类请求改投 zen-gateway，其余协付
+     模型原样走本体的 node:https 签名直连。只读取并设置 OFM `src/eac.js` 导出的
+     测试 seam `lane.fetch`，不修改本体任何文件。任何失败 fail-open。 */
+  try {
+    const { pathToFileURL } = await import('node:url')
+    const divertUrl = pathToFileURL(join(dshHomeDir(), 'plugin-src', 'dsh-ofm-patch', 'src', 'eac-divert.js')).href
+    const { installEacDivert } = await import(divertUrl)
+    const disposeDivert = await installEacDivert({
+      log,
+      resolveHostPort,
+      authCookie,
+    })
+    if (typeof disposeDivert === 'function') {
+      ctx.effect?.(() => () => { try { disposeDivert() } catch { /* 已卸载 */ } }, 'ofm-patch: eac-divert')
+    }
+  } catch (error) {
+    log(`eac-divert: bootstrap FAILED (fail-open) ${String(error?.message ?? error)}`)
   }
 }
 
@@ -369,7 +483,7 @@ async function readCliCredential() {
 
 /** 调 OFM 自身 API（自签 dsh-auth cookie，与白名单同步器同一信任域）。 */
 async function ofmApi(method, path, body) {
-  const port = readPatchConfig().port ?? 3080
+  const port = await resolveHostPort()
   const host = `127.0.0.1:${port}`
   const res = await fetch(`http://${host}/api/our-free-model${path}`, {
     method,
@@ -381,6 +495,78 @@ async function ofmApi(method, path, body) {
   let json = null
   try { json = JSON.parse(text) } catch { /* non-JSON body */ }
   return { ok: res.ok, status: res.status, json, text: text.slice(0, 300) }
+}
+
+/** 探测哪个候选端口真是宿主 webServer（自签 cookie 打 OFM providers 路由，
+ *  必须返回 200 **且**回包是 OFM 的 registry 形状——只看状态码会被同进程的
+ *  其它监听端口（IPC/调试端口）骗过去）。 */
+async function probeHostPort(candidates) {
+  for (const port of candidates) {
+    const host = `127.0.0.1:${port}`
+    try {
+      const res = await fetch(`http://${host}/api/our-free-model/providers`, {
+        headers: { cookie: authCookie(host) },
+        signal: AbortSignal.timeout(4000),
+      })
+      if (!res.ok) continue
+      const json = await res.json().catch(() => null)
+      if (json !== null && (Array.isArray(json.registry) || json.configured !== undefined)) return port
+    } catch { /* 下一个候选 */ }
+  }
+  return 0
+}
+
+/** 解析宿主端口：env → 已学到 → netstat 自发现 → 配置 → 兜底。 */
+async function resolveHostPort() {
+  const fromEnv = typeof process.env?.DSH_WEB_URL === 'string' ? process.env.DSH_WEB_URL.trim() : ''
+  if (fromEnv !== '') {
+    try {
+      const port = Number(new URL(fromEnv).port)
+      if (Number.isInteger(port) && port > 0) return port
+    } catch { /* 落到下一档 */ }
+  }
+  if (learnedHostPort > 0) return learnedHostPort
+  const selfPorts = await discoverSelfPorts()
+  if (selfPorts.length > 0) {
+    /* netstat 给的可能是别的监听端口（本机还可能连 opencode 等），逐个试探确认。 */
+    const confirmed = await probeHostPort(selfPorts)
+    if (confirmed > 0) {
+      learnedHostPort = confirmed
+      log(`hostPort: discovered ${confirmed} via netstat probe (candidates ${selfPorts.join(',')})`)
+      return confirmed
+    }
+    log(`hostPort: netstat candidates ${selfPorts.join(',')} all rejected — falling back to config`)
+  }
+  const configured = readPatchConfig().port
+  if (configured !== undefined) return configured
+  return 3080
+}
+
+/** OFM 聚合车道 `opencode_zen` 的 baseUrl 自校准。
+ *
+ *  该 baseUrl 必须等于「本机当前宿主端口 + 本插件前缀」。它有两个会漂移的因子：
+ *  ①端口每次启动随机（2026-11-27 实测 52201 → 60662）；
+ *  ②前缀在 2026-11-22 由 /api/our-free-model-patch 改为 /api/ofm-patch。
+ *  任何一处过期，OFM 都会把请求打到没人监听的地址（用户侧表现 =
+ *  「fetch failed — connect ECONNREFUSED 127.0.0.1:3080」）。
+ *  只改 baseUrl，apiKey/models/discovered 原样保留；渠道不存在则跳过（不擅自建渠道）。 */
+async function ensureGatewayBaseUrl() {
+  const port = await resolveHostPort()
+  const want = `http://127.0.0.1:${port}${GATEWAY_PREFIX}`
+  let configured = null
+  try {
+    const r = await ofmApi('GET', `/providers?id=${ZEN_PROVIDER}`)
+    configured = r.json?.configured ?? null
+  } catch (error) {
+    return `baseUrl check skipped (OFM unreachable on ${port}: ${String(error?.message ?? error)})`
+  }
+  if (configured === null) return 'baseUrl check skipped (opencode_zen channel absent)'
+  const current = typeof configured.baseUrl === 'string' ? configured.baseUrl.replace(/\/+$/u, '') : ''
+  if (current === want) return 'baseUrl in sync'
+  const saved = await ofmApi('POST', '/providers', { providerId: ZEN_PROVIDER, baseUrl: want })
+  if (!saved.ok) return `baseUrl rewrite FAILED ${saved.status}: ${saved.text}`
+  log(`zen-gateway: baseUrl ${current === '' ? '(empty)' : current} -> ${want}`)
+  return 'baseUrl rewritten'
 }
 
 /** 开启时把 opencode_zen/<id> 复合 id 合入白名单（防白名单同步器误藏渠道模型）。 */
@@ -490,7 +676,8 @@ async function healZenLane() {
 /** 开关操作校验：dsh-auth cookie 验签（与宿主同机信任域，防跨源误触）。 */
 function verifyZenAuth(req) {
   try {
-    const port = readPatchConfig().port ?? 3080
+    /* 请求已经到宿主了，socket 上的 localPort 就是权威端口——比任何推断都准。 */
+    const port = learnHostPort(req) || hostPort()
     const authority = `127.0.0.1:${port}`
     const raw = String(req.headers?.cookie ?? '')
     const name = 'dsh-auth-' + Buffer.from(createHash('sha256').update(authority).digest()).toString('base64url')
