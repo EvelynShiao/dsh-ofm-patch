@@ -584,13 +584,16 @@ function mergeZenWhitelist(upstreamIds) {
   } catch (e) { log(`zen-lane: whitelist merge failed (non-fatal) ${String(e?.message ?? e)}`) }
 }
 
-/** 开关主流程：true=save+discover+白名单；false=remove。全程状态落盘。 */
+/** 开关主流程（2026-12-01 语义重绑到网关车道）：true=确保 opencode_zen 渠道存在且
+ *  baseUrl 指向补丁网关（缺渠道按网关 URL 建档+discover；绝不走 legacy token/52 旧
+ *  清单——那是 11-22 网关架构前的死路，写进去会覆盖掉工作正常的网关车道）；
+ *  false=remove 渠道。state.enabled 保持 legacy 位不动（false），legacy token 循环
+ *  由它门控、永久休眠。 */
 async function applyZenLane(enabled) {
   const state = readZenState()
-  state.enabled = enabled === true
   state.lastError = ''
   try {
-    if (!state.enabled) {
+    if (enabled !== true) {
       const rm = await ofmApi('POST', '/providers/remove', { providerId: ZEN_PROVIDER })
       if (!rm.ok && rm.status !== 404) throw new Error(`remove ${rm.status}: ${rm.text}`)
       state.lastSyncAt = Date.now()
@@ -598,13 +601,23 @@ async function applyZenLane(enabled) {
       log('zen-lane: disabled (opencode_zen removed from aggregate)')
       return state
     }
-    const cred = await readCliCredential()
-    if (cred.error) throw new Error(cred.error)
-    const save = await ofmApi('POST', '/providers', {
-      providerId: ZEN_PROVIDER, enabled: true, apiKey: cred.token,
-      baseUrl: ZEN_BASE_URL, models: ZEN_FALLBACK_MODELS,
-    })
-    if (!save.ok) throw new Error(`save ${save.status}: ${save.text}`)
+    const port = await resolveHostPort()
+    const gatewayUrl = `http://127.0.0.1:${port}${GATEWAY_PREFIX}`
+    const cur = await ofmApi('GET', `/providers?id=${ZEN_PROVIDER}`)
+    if (cur.json?.configured == null) {
+      /* 建档带上网关实盘模型清单（网关 /models 动态拉本机 CLI，服务没起时落到
+         上次缓存清单），避免空 models 被 OFM 校验拒收。 */
+      let models = []
+      try {
+        const mr = await fetch(`${gatewayUrl}/models`, { signal: AbortSignal.timeout(8000) })
+        const mj = await mr.json()
+        models = (Array.isArray(mj?.data) ? mj.data : []).map(m => String(m?.id ?? '')).filter(Boolean)
+      } catch { /* 拉不到就靠 discover 兜底 */ }
+      const save = await ofmApi('POST', '/providers', { providerId: ZEN_PROVIDER, enabled: true, baseUrl: gatewayUrl, ...(models.length ? { models } : {}) })
+      if (!save.ok) throw new Error(`save ${save.status}: ${save.text}`)
+      log(`zen-lane: channel created (gateway baseUrl, keyless, models ${models.length})`)
+    }
+    const note = await ensureGatewayBaseUrl()
     let discovered = 0
     try {
       const disc = await ofmApi('POST', '/providers/discover', { providerId: ZEN_PROVIDER })
@@ -612,14 +625,11 @@ async function applyZenLane(enabled) {
         discovered = disc.json.models.length
         mergeZenWhitelist(disc.json.models)
       }
-    } catch { /* discover 失败不阻断（save 已带内置清单） */ }
-    state.lastTokenHash = createHash('sha256').update(cred.token).digest('hex').slice(0, 16)
-    state.tokenExpires = cred.expires ?? 0
-    state.email = cred.email ?? ''
-    state.modelCount = discovered || ZEN_FALLBACK_MODELS.length
+    } catch { /* discover 失败不阻断（baseUrl 已对、模型清单由网关动态给） */ }
     state.lastSyncAt = Date.now()
+    if (discovered > 0) state.modelCount = discovered
     writeZenState(state)
-    log(`zen-lane: enabled (token …${cred.token.slice(-4)}, models ${state.modelCount}, expires ${new Date(state.tokenExpires).toISOString()})`)
+    log(`zen-lane: enabled via gateway (${note}, models ${discovered || state.modelCount})`)
     return state
   } catch (error) {
     state.lastError = String(error?.message ?? error)
@@ -679,6 +689,14 @@ function verifyZenAuth(req) {
     /* 请求已经到宿主了，socket 上的 localPort 就是权威端口——比任何推断都准。 */
     const port = learnHostPort(req) || hostPort()
     const authority = `127.0.0.1:${port}`
+    /* 设置窗口是 dsh-app://app/ 独立 origin，没有 127.0.0.1 的 dsh-auth cookie——
+       同源 app 请求凭「loopback socket + 应用自身 Origin（或无 Origin）」放行；
+       浏览器跨站 POST 必带外站 Origin，仍然被拒（CSRF 防线不丢）。 */
+    const origin = String(req.headers?.origin ?? '')
+    const appOrigin = origin === '' || origin === 'dsh-app://app' || origin === 'dsh-app://app/' || origin === `http://127.0.0.1:${port}` || origin === `http://127.0.0.1:${port}/`
+    const ra = String(req.socket?.remoteAddress ?? '')
+    const loopback = ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1'
+    if (appOrigin && loopback) return true
     const raw = String(req.headers?.cookie ?? '')
     const name = 'dsh-auth-' + Buffer.from(createHash('sha256').update(authority).digest()).toString('base64url')
     const pair = raw.split(/;\s*/u).find(c => c.startsWith(`${name}=v1.`))
@@ -692,6 +710,18 @@ function verifyZenAuth(req) {
 }
 
 /** 路由：GET 状态 / POST {enabled}。挂在宿主 webServer（同 adapter-compat 模式）。 */
+/** OFM 侧 opencode_zen 渠道实况（聚合渠道=当前网关车道的权威状态）。 */
+async function readLiveLane() {
+  try {
+    const r = await ofmApi('GET', `/providers?id=${ZEN_PROVIDER}`)
+    const c = r.json?.configured
+    return c
+      ? { enabled: c.enabled === true, hasKey: Boolean(c.apiKey), models: c.models?.length ?? 0, discovered: c.discovered?.length ?? 0, lastTest: c.lastTest ?? null }
+      : null
+  } catch { /* OFM 未起/端口变化：live 留空 */ }
+  return null
+}
+
 function installZenLaneRoutes(ctx) {
   try {
     const web = ctx?.get?.('webServer') ?? ctx?.webServer
@@ -708,13 +738,7 @@ function installZenLaneRoutes(ctx) {
       handler: async (req, res) => {
         if (req.method === 'GET') {
           const state = readZenState()
-          let live = null
-          try {
-            const r = await ofmApi('GET', `/providers?id=${ZEN_PROVIDER}`)
-            live = r.json?.configured
-              ? { enabled: r.json.configured.enabled === true, hasKey: Boolean(r.json.configured.apiKey), models: r.json.configured.models?.length ?? 0, discovered: r.json.configured.discovered?.length ?? 0, lastTest: r.json.configured.lastTest ?? null }
-              : null
-          } catch { /* OFM 未起/端口变化：live 留空 */ }
+          const live = await readLiveLane()
           return reply(res, 200, { ok: true, state, live })
         }
         if (req.method === 'POST') {
@@ -724,7 +748,8 @@ function installZenLaneRoutes(ctx) {
           let parsed = {}
           try { parsed = JSON.parse(body || '{}') } catch { /* empty body */ }
           const state = await applyZenLane(parsed.enabled === true)
-          return reply(res, 200, { ok: !state.lastError, state })
+          const live = await readLiveLane()
+          return reply(res, 200, { ok: !state.lastError, state, live, error: state.lastError || undefined })
         }
         return reply(res, 405, { ok: false, error: 'method-not-allowed' })
       },

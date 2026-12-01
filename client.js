@@ -740,26 +740,28 @@ window.__ModuleLoader__.load({
         const box = document.getElementById('ofmp-zen-status')
         if (!box) return
         if (busyText) { box.textContent = busyText; return }
+        const paint = body => {
+          const live = body?.live ?? null
+          const st = body?.state ?? {}
+          const zenBox = document.querySelector('[data-ofmp-zen]')
+          /* 2026-12-01 重绑：勾选态跟聚合渠道实况（live）走——网关车道常开时勾
+             是真勾；legacy state.enabled 只剩展示位，不再驱动开关语义。 */
+          const on = live ? live.enabled === true : st.enabled === true
+          if (zenBox) zenBox.checked = on
+          if (body?.ok === false && body?.error) { box.textContent = `⚠ ${body.error}`; return }
+          if (!on) { box.textContent = t('zenOff'); return }
+          const parts = [`${live?.models ?? st.modelCount ?? '?'} models`]
+          if (live?.hasKey === false) parts.push('gateway keyless')
+          const lt = live?.lastTest
+          if (lt) parts.push(`${lt.ok ? '✓' : '⚠'} ${lt.status ?? ''} ${String(lt.message ?? '').slice(0, 60)}`.trim())
+          box.textContent = parts.join(' · ')
+        }
+        /* POST 返回（成功带 live，失败带 error）：直接呈现，免二次 GET 把错误文案冲掉。 */
+        if (resultBody && typeof resultBody === 'object') { paint(resultBody); return }
         fetch('/api/ofm-patch/zen-lane', { signal: AbortSignal.timeout(10_000) })
           .then(r => r.json())
-          .then(body => {
-            const st = body?.state ?? {}
-            const zenBox = document.querySelector('[data-ofmp-zen]')
-            if (zenBox) zenBox.checked = st.enabled === true
-            if (st.enabled !== true) {
-              box.textContent = body?.ok === false && st.lastError ? `${t('zenOff')} · ${st.lastError}` : t('zenOff')
-              return
-            }
-            if (body?.live && body.live.enabled !== true) { box.textContent = `${t('zenBusy')}` ; return }
-            const days = st.tokenExpires ? Math.max(0, Math.round((st.tokenExpires - Date.now()) / 86_400_000)) : null
-            const until = st.tokenExpires ? new Date(st.tokenExpires).toISOString().slice(0, 10) : '?'
-            const parts = [`${st.modelCount ?? '?'} models`]
-            if (days !== null) parts.push(`token→${until} (${days}d)`)
-            if (st.lastSyncAt) parts.push(`sync ${new Date(st.lastSyncAt).toLocaleTimeString()}`)
-            box.textContent = (st.lastError ? `⚠ ${st.lastError}` : '✓') + ' ' + parts.join(' · ')
-          })
+          .then(paint)
           .catch(e => { box.textContent = String(e?.message ?? e) })
-        if (resultBody?.state) { /* POST 返回已带状态：先呈现，GET 随后校准 */ }
       } catch { /* fail-open */ }
     }
 

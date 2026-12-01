@@ -33,7 +33,7 @@ import http from 'node:http'
 import { createHash } from 'node:crypto'
 import { readFileSync, appendFileSync, mkdirSync, writeFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
-import { bridgeStream, createSession, deleteBridgeSession, readBridgeJson } from './opencode-bridge.js'
+import { bridgeStream, createSession, deleteBridgeSession, ensureService, readBridgeJson } from './opencode-bridge.js'
 
 export const ZEN_SESSION_BINDINGS_PATH = join(dshHomeDir(), 'our-free-model-patch', 'zen-session-bindings.json')
 const zenBindings = new Map()
@@ -544,6 +544,10 @@ export function isBridgeSessionRow(row) {
   return false
 }
 async function cleanupBridgeSessions({ dryRun = false, log = () => {} } = {}) {
+  /* 用户主动点清理=明确意图，允许按需拉起 opencode 服务（否则服务没在跑时
+     按钮永远 503 隐藏，清理功能形同虚设——2026-12-01 用户实锤）。 */
+  const svc = await ensureService({ autostart: true })
+  if (svc === null) return { ok: false, reason: 'opencode 服务不可用且无法拉起（未装 CLI？）' }
   const listed = await readBridgeJson('/api/session', { timeoutMs: 15000 })
   if (listed.status !== 200) return { ok: false, reason: `opencode service not reachable (status ${listed.status})` }
   const rows = (Array.isArray(listed.data) ? listed.data : listed.data?.data) ?? []
