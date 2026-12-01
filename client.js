@@ -614,15 +614,24 @@ window.__ModuleLoader__.load({
           }
           document.addEventListener('click', popCloser)
         })
-      } catch { /* fail-open */ }
+      } catch (e) {
+        /* fail-open 但必须清幽灵态：构建中途抛错时 morePop 已赋值（DOM 半挂或
+           未挂），不清的话之后每次点击都走「toggle 关闭」分支，按钮永久点不开
+           （2026-12-01 buildControlPanel 的 wrap ReferenceError 实锤）。 */
+        try { closeMorePop() } catch { /* already gone */ }
+        try { console.warn('[dsh-ofm-patch] 「更多」浮层构建失败:', e && (e.stack || e.message || e)) } catch { /* 不可控环境 */ }
+      }
     }
 
     /* ── 控制面板（fixed 定位，不碰 React 树）──────────────────────────── */
     function buildControlPanel() {
       const existing = document.getElementById('ofmp-panel')
       if (existing) return existing
+      /* wrap 必须声明在 try 外：try 是块级作用域，末尾 `return wrap` 在 catch
+         之后拿不到它 → ReferenceError → toggleMorePop 静默失败且 morePop 已
+         赋值成幽灵态，「更多 ▾」从此永远点不开（2026-12-01 真机实锤）。 */
+      const wrap = document.createElement('div')
       try {
-        const wrap = document.createElement('div')
         wrap.id = 'ofmp-panel'
         wrap.dataset.plugin = NS
         wrap.innerHTML = [
