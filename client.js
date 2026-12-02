@@ -107,6 +107,7 @@ window.__ModuleLoader__.load({
       hideAria: '收起 {name}',
       collapseAll: '收起全部（恢复默认保留）',
       collapseAllTitle: '从保留名单移除 {n} 个跳转过的 tab，恢复默认收纳',
+      panelToggle: '插件开关 · 账号车道 · 会话清理',
       foldbarTitle: 'ofm-patch：点击展开/收起这个大项',
       bigItem: '大项（{h}px）',
       zenTitle: 'OpenCode 账号车道（ofm-patch 代管）',
@@ -139,6 +140,7 @@ window.__ModuleLoader__.load({
       hideAria: 'Collapse {name}',
       collapseAll: 'Collapse all (restore defaults)',
       collapseAllTitle: 'Remove {n} jumped-to tabs from the keep list and restore default tidy',
+      panelToggle: 'Plugin switches · account lane · session cleanup',
       foldbarTitle: 'ofm-patch: click to expand/collapse this block',
       zenTitle: 'OpenCode account lane (managed by ofm-patch)',
       zenEnable: 'Enable (opencode_zen channel, borrows CLI login)',
@@ -373,6 +375,11 @@ window.__ModuleLoader__.load({
           '  border-top:1px dashed var(--dsw-alias-border-l2,rgb(120 140 170/40%));',
           '  color:var(--dsw-alias-label-secondary,#9fb3d1)}',
           '.ofmp-morepop .ofmp-collapse-all:hover{color:var(--dsw-alias-label-primary,#dfe9f8)}',
+          '.ofmp-morepop .ofmp-panelbox{margin:2px 0 6px}',
+          '.ofmp-morepop .ofmp-paneltoggle{display:block;width:100%;text-align:left;padding:6px 8px;border:1px dashed var(--dsw-alias-border-l2,rgb(120 140 170/40%));',
+          '  border-radius:8px;background:var(--dsw-alias-bg-layer-1,rgb(127 127 127/6%));',
+          '  color:var(--dsw-alias-label-secondary,#9fb3d1);font-size:12px;cursor:pointer}',
+          '.ofmp-morepop .ofmp-paneltoggle:hover{color:var(--dsw-alias-label-primary,#dfe9f8);border-color:var(--dsw-alias-state-business-primary,rgb(90 140 220/60%))}',
         ].join('')
         document.head.appendChild(style)
       } catch { /* 样式失败折叠条仍可用（裸样式） */ }
@@ -502,6 +509,9 @@ window.__ModuleLoader__.load({
     }
     let morePop = null
     let popCloser = null
+    /* 顶部的「插件开关 / 账号车道 / 会话清理」折叠条是否收起（默认收起：
+       tab 跳转才是「更多」的主职；但入口钉在浮层第一屏，一眼可见）。 */
+    let panelCollapsed = true
     function closeMorePop() {
       try { morePop?.remove() } catch { /* already gone */ }
       morePop = null
@@ -529,6 +539,27 @@ window.__ModuleLoader__.load({
         head.className = 'ofmp-pop-head'
         head.textContent = t('popHead')
         morePop.appendChild(head)
+        /* 2026-12-02：「插件开关 / 账号车道 / 会话清理」原来挂在 12 行 tab 之后（浮层
+           可视 313px、内容 573px），要点开→往下滚→里面还有一层滚动，用户实测
+           「找不到」。改成顶部折叠条：打开浮层第一眼就能看到入口，点一下展开。 */
+        const panelBox = document.createElement('div')
+        panelBox.className = 'ofmp-panelbox'
+        const panelToggle = document.createElement('button')
+        panelToggle.type = 'button'
+        panelToggle.className = 'ofmp-paneltoggle'
+        panelToggle.setAttribute('aria-expanded', panelCollapsed ? 'false' : 'true')
+        panelToggle.dataset.ofmpI18n = 'panelToggle'
+        panelToggle.textContent = `${panelCollapsed ? '▸' : '▾'} ${t('panelToggle')}`
+        panelToggle.addEventListener('click', event => {
+          event.stopPropagation()
+          panelCollapsed = !panelCollapsed
+          panelToggle.setAttribute('aria-expanded', String(!panelCollapsed))
+          panelToggle.textContent = `${panelCollapsed ? '▸' : '▾'} ${t('panelToggle')}`
+          const body = document.getElementById('ofmp-panel')
+          if (body) body.style.display = panelCollapsed ? 'none' : ''
+        })
+        panelBox.appendChild(panelToggle)
+        morePop.appendChild(panelBox)
         for (const tab of tabs) {
           const id = tabIdOf(tab)
           const row = document.createElement('div')
@@ -594,7 +625,8 @@ window.__ModuleLoader__.load({
         const panel = buildControlPanel()
         if (panel) {
           if (panel.parentElement) panel.remove()
-          morePop.appendChild(panel)
+          panel.style.display = panelCollapsed ? 'none' : ''
+          panelBox.appendChild(panel)   // 挂在顶部折叠条下面（不是 tab 行之后）
         }
         document.body.appendChild(morePop)
         refreshPanelTexts()
@@ -805,7 +837,12 @@ window.__ModuleLoader__.load({
           const txt = t(el.dataset.ofmpI18n)
           if (el.textContent !== txt) el.textContent = txt
         }
-
+        /* 顶部折叠条不在 #ofmp-panel 内（同级），单独跟随语言刷新，保留 ▾/▸。 */
+        const tog = document.querySelector('.ofmp-paneltoggle')
+        if (tog) {
+          const txt = `${panelCollapsed ? '▸' : '▾'} ${t('panelToggle')}`
+          if (tog.textContent !== txt) tog.textContent = txt
+        }
       } catch { /* fail-open */ }
     }
     /** tab 勾选列表：打开面板时从 DOM 采集（OFM 未渲染则提示）。 */
