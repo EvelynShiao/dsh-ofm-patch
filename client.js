@@ -119,7 +119,7 @@ window.__ModuleLoader__.load({
       autoCleanKeep: '保留最近',
       autoCleanDays: '天内用过的（最新 {n} 个始终保留）',
       autoCleanOff: '未开启 · 只在点下面按钮时清理',
-      autoCleanPending: '已开启 · 下次后台检查时清理（每小时一次）',
+      autoCleanPending: '已开启 · 下次使用 zen 车道时清理（间隔至少 {n} 小时）',
       autoCleanLast: '上次清理：删除 {deleted} 个 / 候选 {candidates} 个 · {when}',
       autoCleanBusy: '保存中…',
       cleanupTitle: 'OpenCode 桥接会话清理',
@@ -159,7 +159,7 @@ window.__ModuleLoader__.load({
       autoCleanKeep: 'Keep sessions used within',
       autoCleanDays: 'days (newest {n} always kept)',
       autoCleanOff: 'Off · cleanup only when you press the button below',
-      autoCleanPending: 'On · cleanup runs on the next hourly check',
+      autoCleanPending: 'On · cleans on the next zen lane use (at most once every {n}h)',
       autoCleanLast: 'Last cleanup: deleted {deleted} / candidates {candidates} · {when}',
       autoCleanBusy: 'Saving…',
       cleanupTitle: 'OpenCode bridge session cleanup',
@@ -874,7 +874,7 @@ window.__ModuleLoader__.load({
         if (last && last.at) {
           box.textContent = t('autoCleanLast', { deleted: last.deleted ?? 0, candidates: last.candidates ?? 0, when: new Date(last.at).toLocaleString() })
         } else {
-          box.textContent = t('autoCleanPending')
+          box.textContent = t('autoCleanPending', { n: c.intervalHours ?? 6 })
         }
       } catch { /* fail-open */ }
     }

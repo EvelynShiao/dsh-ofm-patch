@@ -316,13 +316,13 @@ export async function apply(ctx, config) {
      （26 模型+opencode.ai/inference）。v5 起配置由 zen-gateway 自维护，
      heal 只保留「读状态」语义，不再写 settings。 */
   installZenLaneRoutes(ctx)
-  startZenTokenSync()
+  /* startZenTokenSync() 已停：legacy 开关不再置 state.enabled=true（语义已重绑到
+     网关车道），该循环永远 early-return，纯属定时唤醒，删掉省电。 */
   installAutoCleanupRoutes(ctx)
-  /* 自动清理节奏：启动后 5 分钟一次，此后每 60 分钟一次（开关关着则空转跳过）。 */
-  setTimeout(() => { void runAutoCleanupTick('boot') }, 5 * 60_000).unref?.()
-  const autoCleanupTimer = setInterval(() => { void runAutoCleanupTick('interval') }, 60 * 60_000)
-  autoCleanupTimer.unref?.()
-  ctx.effect?.(() => () => { clearInterval(autoCleanupTimer) }, 'ofm-patch: auto-cleanup timer')
+  /* 自动清理**不设后台定时器**（用户 2026-12-02 定案：每小时拉起检查太耗能）。
+     触发点改到 zen 车道真正被使用时（zen-gateway 的 chat/completions 入口），
+     那一刻 opencode 服务本来就在工作，清理是零额外开销；另有 intervalHours
+     节流，避免每轮都扫。 */
   // healZenLane() 不再自动调用（v4 遗物，会覆盖 v5 配置）
 
   /* v5 · zen 桥接网关（2026-11-22：DSH 插件沙箱阻止 listen，改挂宿主 webServer prefix 路由）。
@@ -772,24 +772,6 @@ function installZenLaneRoutes(ctx) {
 async function loadAutoCleanupModule() {
   const { pathToFileURL } = await import('node:url')
   return import(pathToFileURL(join(dshHomeDir(), 'plugin-src', 'dsh-ofm-patch', 'src', 'auto-cleanup.js')).href)
-}
-
-let autoCleanupRunning = false
-async function runAutoCleanupTick(reason) {
-  if (autoCleanupRunning) return
-  autoCleanupRunning = true
-  try {
-    const ac = await loadAutoCleanupModule()
-    const config = ac.readAutoCleanupConfig()
-    if (config.enabled !== true) return
-    const result = await ac.runAutoCleanup({ config, log })
-    ac.writeAutoCleanupConfig({ last: { at: Date.now(), reason, ...result } })
-    log(`auto-cleanup[${reason}]: matched=${result.matched ?? '-'} candidates=${result.candidates ?? '-'} deleted=${result.deleted ?? 0} pruned=${result.pruned ?? 0}${result.skipped ? ` skipped=${result.skipped}` : ''}`)
-  } catch (error) {
-    log(`auto-cleanup[${reason}]: FAILED (fail-open) ${String(error?.message ?? error)}`)
-  } finally {
-    autoCleanupRunning = false
-  }
 }
 
 function installAutoCleanupRoutes(ctx) {

@@ -555,6 +555,33 @@ async function handleChat(req, res, body, log) {
   log(`chat: model=${modelId} ok=${outcome.ok}${outcome.ok ? '' : ` err=${String(outcome.error?.message ?? outcome.error).slice(0, 160)}`} bytes=${finalText.length} toolCalls=${toolCalls.length}`)
 }
 
+/* ── 自动清理触发（懒执行，不设后台定时器）──────────────────────────────
+ * 2026-12-02 用户定案：每小时拉起检查太耗能，改成「下次用 zen 车道时清理」。
+ * 这里只做节流判断；真正扫描/删除在 src/auto-cleanup.js（动态 import 避免与
+ * 本模块的静态循环依赖）。opencode 服务此刻必然在跑（正为这一轮服务）。 */
+let autoCleanupModule = null
+let autoCleanupInFlight = false
+export async function maybeAutoCleanup(log = () => {}) {
+  if (autoCleanupInFlight) return
+  autoCleanupInFlight = true
+  try {
+    autoCleanupModule ??= await import('./auto-cleanup.js')
+    const ac = autoCleanupModule
+    const config = ac.readAutoCleanupConfig()
+    if (config.enabled !== true) return
+    const intervalMs = Math.max(1, config.intervalHours ?? 6) * 3_600_000
+    const lastAt = Number(config.last?.at ?? 0)
+    if (Number.isFinite(lastAt) && lastAt > 0 && Date.now() - lastAt < intervalMs) return
+    const result = await ac.runAutoCleanup({ config, log })
+    ac.writeAutoCleanupConfig({ last: { at: Date.now(), reason: 'zen-turn', ...result } })
+    log(`auto-cleanup[zen-turn]: matched=${result.matched ?? '-'} candidates=${result.candidates ?? '-'} deleted=${result.deleted ?? 0} pruned=${result.pruned ?? 0}${result.skipped ? ` skipped=${result.skipped}` : ''}`)
+  } catch (error) {
+    log(`auto-cleanup[zen-turn]: skipped ${String(error?.message ?? error)}`)
+  } finally {
+    autoCleanupInFlight = false
+  }
+}
+
 /* ── 清理：本插件创建的桥接会话（agent 名单过滤；OpenCode 侧无自动清理，这里补位） ──
  * 2026-11-24 实测 GET /api/session 行形状：{id, projectID, agent, model, cost, tokens,
  * outcome, time, location}——agent 恒为字符串（"mute2"/"build"），无顶层 directory
@@ -679,6 +706,11 @@ export function createZenGatewayHandler({ log = () => {} } = {}) {
             res.end(JSON.stringify(errorPayload('request body is not valid JSON', 'bad_json')))
             return
           }
+          /* 自动清理的触发点（用户 2026-12-02 定案：不要每小时后台拉起，改成
+             「下次用 zen 车道时顺手清」）——此刻 opencode 服务本来就在为这轮
+             服务，清理是零额外开销；带 intervalHours 节流，不是每轮都扫。
+             fire-and-forget：绝不给这一轮加延迟，失败只记日志。 */
+          void maybeAutoCleanup(log)
           void handleChat(req, res, parsed, log).catch(error => {
             log(`chat handler FAILED ${String(error?.message ?? error)}`)
             if (!res.headersSent) {

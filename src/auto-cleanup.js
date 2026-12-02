@@ -40,6 +40,7 @@ export const DEFAULT_AUTO_CLEANUP = Object.freeze({
   retentionDays: 3,
   keepRecent: 20,
   minIdleMinutes: 30,
+  intervalHours: 6,
 })
 
 const clampInt = (value, min, max, fallback) => {
@@ -56,6 +57,7 @@ export function readAutoCleanupConfig() {
     retentionDays: clampInt(saved.retentionDays, 1, 90, DEFAULT_AUTO_CLEANUP.retentionDays),
     keepRecent: clampInt(saved.keepRecent, 1, 500, DEFAULT_AUTO_CLEANUP.keepRecent),
     minIdleMinutes: clampInt(saved.minIdleMinutes, 5, 1440, DEFAULT_AUTO_CLEANUP.minIdleMinutes),
+    intervalHours: clampInt(saved.intervalHours, 1, 168, DEFAULT_AUTO_CLEANUP.intervalHours),
     last: saved.last && typeof saved.last === 'object' ? saved.last : null,
   }
 }
@@ -68,6 +70,7 @@ export function writeAutoCleanupConfig(patch = {}) {
     ...(patch.retentionDays === undefined ? {} : { retentionDays: clampInt(patch.retentionDays, 1, 90, cur.retentionDays) }),
     ...(patch.keepRecent === undefined ? {} : { keepRecent: clampInt(patch.keepRecent, 1, 500, cur.keepRecent) }),
     ...(patch.minIdleMinutes === undefined ? {} : { minIdleMinutes: clampInt(patch.minIdleMinutes, 5, 1440, cur.minIdleMinutes) }),
+    ...(patch.intervalHours === undefined ? {} : { intervalHours: clampInt(patch.intervalHours, 1, 168, cur.intervalHours) }),
     ...(patch.last === undefined ? {} : { last: patch.last }),
   }
   const path = AUTO_CLEANUP_PATH()
