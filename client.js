@@ -114,6 +114,14 @@ window.__ModuleLoader__.load({
       zenEnable: '启用（opencode_zen 渠道，借 CLI 登录账号）',
       zenOff: '已关闭',
       zenBusy: '切换中…',
+      autoCleanTitle: '自动清理（推荐开启）',
+      autoCleanEnable: '定期清理旧桥接会话',
+      autoCleanKeep: '保留最近',
+      autoCleanDays: '天内用过的（最新 {n} 个始终保留）',
+      autoCleanOff: '未开启 · 只在点下面按钮时清理',
+      autoCleanPending: '已开启 · 下次后台检查时清理（每小时一次）',
+      autoCleanLast: '上次清理：删除 {deleted} 个 / 候选 {candidates} 个 · {when}',
+      autoCleanBusy: '保存中…',
       cleanupTitle: 'OpenCode 桥接会话清理',
       cleanupPreview: '可清理 {n} / 共 {total} 个桥接会话（只删 opencode 侧的，DSH 历史不动）',
       cleanupButton: '清理 {n} 个会话',
@@ -146,6 +154,14 @@ window.__ModuleLoader__.load({
       zenEnable: 'Enable (opencode_zen channel, borrows CLI login)',
       zenOff: 'Off',
       zenBusy: 'Switching…',
+      autoCleanTitle: 'Auto cleanup (recommended)',
+      autoCleanEnable: 'Periodically clean old bridge sessions',
+      autoCleanKeep: 'Keep sessions used within',
+      autoCleanDays: 'days (newest {n} always kept)',
+      autoCleanOff: 'Off · cleanup only when you press the button below',
+      autoCleanPending: 'On · cleanup runs on the next hourly check',
+      autoCleanLast: 'Last cleanup: deleted {deleted} / candidates {candidates} · {when}',
+      autoCleanBusy: 'Saving…',
       cleanupTitle: 'OpenCode bridge session cleanup',
       cleanupPreview: '{n} of {total} bridge sessions cleanable (opencode side only; DSH history untouched)',
       cleanupButton: 'Clean {n} sessions',
@@ -633,6 +649,7 @@ window.__ModuleLoader__.load({
         renderTabList()
         renderZenStatus()
         refreshCleanupPreview()
+        loadAutoClean()
         const r = anchor.getBoundingClientRect()
         morePop.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 250))}px`
         morePop.style.top = `${r.bottom + 6}px`
@@ -679,6 +696,10 @@ window.__ModuleLoader__.load({
           '  <div class="ofmp-pop-sub" data-ofmp-i18n="zenTitle"></div>',
           '  <label><input type="checkbox" data-ofmp-zen> <span data-ofmp-i18n="zenEnable"></span></label>',
           '  <div id="ofmp-zen-status" class="ofmp-hint"></div>',
+          '  <div class="ofmp-pop-sub" data-ofmp-i18n="autoCleanTitle"></div>',
+          '  <label><input type="checkbox" data-ofmp-autoclean> <span data-ofmp-i18n="autoCleanEnable"></span></label>',
+          '  <div class="ofmp-hint"><span data-ofmp-autoclean-keep></span> <input type="number" data-ofmp-retention min="1" max="90" style="width:52px"> <span data-ofmp-autoclean-days></span></div>',
+          '  <div id="ofmp-autoclean-status" class="ofmp-hint"></div>',
           '  <div class="ofmp-pop-sub" data-ofmp-i18n="cleanupTitle"></div>',
           '  <div id="ofmp-cleanup-status" class="ofmp-hint"></div>',
           '  <button id="ofmp-cleanup-btn" type="button" hidden></button>',
@@ -746,6 +767,10 @@ window.__ModuleLoader__.load({
             refreshCleanupPreview({ updateBox: false }) // 保留结果文案，只刷新按钮与计数
           }
         })
+        const autoBox = wrap.querySelector('[data-ofmp-autoclean]')
+        if (autoBox) autoBox.addEventListener('change', () => { void pushAutoClean({ enabled: autoBox.checked }) })
+        const autoNum = wrap.querySelector('[data-ofmp-retention]')
+        if (autoNum) autoNum.addEventListener('change', () => { void pushAutoClean({ retentionDays: Number(autoNum.value) }) })
         const style = document.createElement('style')
         style.dataset.plugin = NS
         style.textContent = [
@@ -825,6 +850,55 @@ window.__ModuleLoader__.load({
         if (updateBox) renderCleanupStatus(`⚠ ${String(e?.message ?? e)}`)
         if (btn) btn.hidden = true
       }
+    }
+
+    /* ── 自动清理桥接会话（2026-12-02）：开关 + 保留天数，落
+   $DSH_HOME/our-free-model-patch/auto-cleanup.json；后台每小时跑一次。 ── */
+    function renderAutoClean(busyText, cfg) {
+      try {
+        const box = document.getElementById('ofmp-autoclean-status')
+        if (!box) return
+        if (busyText) { box.textContent = busyText; return }
+        const c = cfg ?? {}
+        const cb = document.querySelector('[data-ofmp-autoclean]')
+        const num = document.querySelector('[data-ofmp-retention]')
+        const keepLabel = document.querySelector('[data-ofmp-autoclean-keep]')
+        const daysLabel = document.querySelector('[data-ofmp-autoclean-days]')
+        const keepRecent = c.keepRecent ?? 20
+        if (keepLabel) keepLabel.textContent = t('autoCleanKeep')
+        if (daysLabel) daysLabel.textContent = t('autoCleanDays', { n: keepRecent })
+        if (cb) cb.checked = c.enabled === true
+        if (num && document.activeElement !== num) num.value = String(c.retentionDays ?? 3)
+        if (c.enabled !== true) { box.textContent = t('autoCleanOff'); return }
+        const last = c.last
+        if (last && last.at) {
+          box.textContent = t('autoCleanLast', { deleted: last.deleted ?? 0, candidates: last.candidates ?? 0, when: new Date(last.at).toLocaleString() })
+        } else {
+          box.textContent = t('autoCleanPending')
+        }
+      } catch { /* fail-open */ }
+    }
+    async function loadAutoClean() {
+      try {
+        const res = await fetch('/api/ofm-patch/auto-cleanup', { signal: AbortSignal.timeout(15_000) })
+        const body = await res.json().catch(() => null)
+        if (!body || body.ok !== true) { renderAutoClean(`⚠ ${body?.error ?? t('cleanupFail')}`); return }
+        renderAutoClean(null, body.config)
+      } catch (e) { renderAutoClean(`⚠ ${String(e?.message ?? e)}`) }
+    }
+    async function pushAutoClean(patch) {
+      renderAutoClean(t('autoCleanBusy'))
+      try {
+        const res = await fetch('/api/ofm-patch/auto-cleanup', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(patch),
+          signal: AbortSignal.timeout(120_000),
+        })
+        const body = await res.json().catch(() => null)
+        if (!body || body.ok !== true) { renderAutoClean(`⚠ ${body?.error ?? 'fail'}`); return }
+        renderAutoClean(null, body.config)
+      } catch (e) { renderAutoClean(`⚠ ${String(e?.message ?? e)}`) }
     }
 
     /** 面板文案随宿主语言刷新：每次打开面板时重写带 data-ofmp-i18n 标记的

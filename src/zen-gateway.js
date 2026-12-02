@@ -394,6 +394,28 @@ export function zenSessionDebug() {
   return [...zenBindings.entries()].map(([key, row]) => ({ key: key.split('\0')[0], model: row.model, sessionId: row.sessionId, cursor: row.cursor, updatedAt: row.updatedAt }))
 }
 
+/** sessionId → 最近一次绑定更新时间（自动清理判断「这个会话还活着吗」用）。 */
+export function zenBindingIndex() {
+  loadZenBindings()
+  const index = new Map()
+  for (const row of zenBindings.values()) {
+    const cur = index.get(row.sessionId) ?? 0
+    if ((row.updatedAt ?? 0) > cur) index.set(row.sessionId, row.updatedAt ?? 0)
+  }
+  return index
+}
+
+/** 剪掉指向已不存在会话的绑定条目（绑定文件只增不减一样会积压）。返回删除条数。 */
+export function pruneZenBindings(keepSessionIds) {
+  loadZenBindings()
+  let removed = 0
+  for (const [key, row] of [...zenBindings.entries()]) {
+    if (!keepSessionIds.has(row.sessionId)) { zenBindings.delete(key); removed += 1 }
+  }
+  if (removed > 0) saveZenBindings()
+  return removed
+}
+
 /* ── OpenAI 响应小件 ── */
 
 let chunkCounter = 0

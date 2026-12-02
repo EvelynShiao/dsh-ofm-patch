@@ -317,6 +317,12 @@ export async function apply(ctx, config) {
      heal 只保留「读状态」语义，不再写 settings。 */
   installZenLaneRoutes(ctx)
   startZenTokenSync()
+  installAutoCleanupRoutes(ctx)
+  /* 自动清理节奏：启动后 5 分钟一次，此后每 60 分钟一次（开关关着则空转跳过）。 */
+  setTimeout(() => { void runAutoCleanupTick('boot') }, 5 * 60_000).unref?.()
+  const autoCleanupTimer = setInterval(() => { void runAutoCleanupTick('interval') }, 60 * 60_000)
+  autoCleanupTimer.unref?.()
+  ctx.effect?.(() => () => { clearInterval(autoCleanupTimer) }, 'ofm-patch: auto-cleanup timer')
   // healZenLane() 不再自动调用（v4 遗物，会覆盖 v5 配置）
 
   /* v5 · zen 桥接网关（2026-11-22：DSH 插件沙箱阻止 listen，改挂宿主 webServer prefix 路由）。
@@ -756,4 +762,70 @@ function installZenLaneRoutes(ctx) {
     })
     log('zen-lane: routes registered (/api/ofm-patch/zen-lane)')
   } catch (e) { log(`zen-lane: route install FAILED ${String(e?.message ?? e)}`) }
+}
+
+/* ── 自动清理 OpenCode 桥接会话（2026-12-02）─────────────────────────────
+ * 背景：zen 网关每段对话在 opencode 侧建会话，只有「换新即自清」和手动清理，
+ * 聊完不再打开的会话永久积压（用户实测 34/35）。策略见 src/auto-cleanup.js 头注：
+ * 只动桥接会话、最新 N 个永远保留、超过保留天数且超过最小空闲才删、服务没跑
+ * 就跳过、删完剪绑定条目。开关与参数落 $DSH_HOME/our-free-model-patch/auto-cleanup.json。 */
+async function loadAutoCleanupModule() {
+  const { pathToFileURL } = await import('node:url')
+  return import(pathToFileURL(join(dshHomeDir(), 'plugin-src', 'dsh-ofm-patch', 'src', 'auto-cleanup.js')).href)
+}
+
+let autoCleanupRunning = false
+async function runAutoCleanupTick(reason) {
+  if (autoCleanupRunning) return
+  autoCleanupRunning = true
+  try {
+    const ac = await loadAutoCleanupModule()
+    const config = ac.readAutoCleanupConfig()
+    if (config.enabled !== true) return
+    const result = await ac.runAutoCleanup({ config, log })
+    ac.writeAutoCleanupConfig({ last: { at: Date.now(), reason, ...result } })
+    log(`auto-cleanup[${reason}]: matched=${result.matched ?? '-'} candidates=${result.candidates ?? '-'} deleted=${result.deleted ?? 0} pruned=${result.pruned ?? 0}${result.skipped ? ` skipped=${result.skipped}` : ''}`)
+  } catch (error) {
+    log(`auto-cleanup[${reason}]: FAILED (fail-open) ${String(error?.message ?? error)}`)
+  } finally {
+    autoCleanupRunning = false
+  }
+}
+
+function installAutoCleanupRoutes(ctx) {
+  try {
+    const web = ctx?.get?.('webServer') ?? ctx?.webServer
+    if (!web || typeof web.register !== 'function') return
+    const reply = (res, status, obj) => {
+      try { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-transform' }); res.end(JSON.stringify(obj)) } catch { /* ignore */ }
+    }
+    web.register({
+      kind: 'exact',
+      path: '/api/ofm-patch/auto-cleanup',
+      handler: async (req, res) => {
+        try {
+          const ac = await loadAutoCleanupModule()
+          if (req.method === 'GET') return reply(res, 200, { ok: true, config: ac.readAutoCleanupConfig() })
+          if (req.method === 'POST') {
+            if (!verifyZenAuth(req)) return reply(res, 401, { ok: false, error: 'bad dsh-auth cookie' })
+            let body = ''
+            try { for await (const chunk of req) { body += chunk; if (body.length > 16384) throw new Error('body too large') } } catch { /* clamp */ }
+            let parsed = {}
+            try { parsed = JSON.parse(body || '{}') } catch { /* empty body */ }
+            let config = ac.writeAutoCleanupConfig(parsed)
+            let result = null
+            if (parsed.runNow === true) {
+              result = await ac.runAutoCleanup({ config })
+              config = ac.writeAutoCleanupConfig({ last: { at: Date.now(), reason: 'manual-preview', ...result } })
+            }
+            return reply(res, 200, { ok: true, config, result })
+          }
+          return reply(res, 405, { ok: false, error: 'method-not-allowed' })
+        } catch (error) {
+          return reply(res, 502, { ok: false, error: String(error?.message ?? error) })
+        }
+      },
+    })
+    log('auto-cleanup: route registered (/api/ofm-patch/auto-cleanup)')
+  } catch (e) { log(`auto-cleanup: route install FAILED ${String(e?.message ?? e)}`) }
 }
