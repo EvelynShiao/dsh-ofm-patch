@@ -284,8 +284,17 @@ export async function apply(ctx, config) {
   setTimeout(() => { void run('boot') }, 3_000).unref?.()
   setTimeout(() => { void run('boot-retry') }, 20_000).unref?.()
 
-  // 2) 周期同步（拦截上游 catalog sync 新暴露的模型）
-  const timer = setInterval(() => { void run('interval') }, SYNC_INTERVAL_MS)
+  /* 2) 事件驱动同步（2026-12-06 用户要求「别每 60s 扫，选模型时再同步」）：
+     宿主在模型目录或 provider 拓扑变化时发 llm/models-updated / llm/adapters-updated，
+     那一刻才是白名单需要重算的时机（新模型刚可见，正是要拦截的窗口）。
+     保留 30 分钟低频兜底（防事件丢失/上游静默变更），不再 60s 轮询。 */
+  const onModelsUpdated = (provider) => {
+    if (typeof provider === 'string' && provider !== '' && !ROUTES.includes(provider) && !provider.startsWith('our-free-model')) return
+    void run('models-updated')
+  }
+  try { ctx.on('llm/models-updated', onModelsUpdated) } catch { /* 事件不存在则只剩兜底 */ }
+  try { ctx.on('llm/adapters-updated', () => { void run('adapters-updated') }) } catch { /* 同上 */ }
+  const timer = setInterval(() => { void run('interval') }, 30 * 60_000)
   timer.unref?.()
 
   // 3) 白名单文件热改 → 立即重算（防抖）
