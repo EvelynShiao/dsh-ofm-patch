@@ -62,12 +62,14 @@ window.__ModuleLoader__.load({
     const OFM_PANEL_SEL = '.ofm_panel'
 
     /* ── 偏好读写 ─────────────────────────────────────────────────────── */
-    const DEFAULT_PREFS = { motion: true, ads: true, fold: true, tidy: true, collapseNew: true, keepTabs: ['free', 'eac'] }
+    const DEFAULT_PREFS = { motion: true, ads: true, fold: true, tidy: true, collapseNew: true, keepTabs: ['free', 'eac'], keepGroups: null }
     let prefs = JSON.parse(JSON.stringify(DEFAULT_PREFS))
     try {
       const saved = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')
       for (const k of ['motion', 'ads', 'fold', 'tidy', 'collapseNew']) if (typeof saved[k] === 'boolean') prefs[k] = saved[k]
       if (Array.isArray(saved.keepTabs)) prefs.keepTabs = saved.keepTabs.filter(x => typeof x === 'string')
+      /* null = 未显式设置，按页签派生分组保留（3.x 分组行）；用户点过 ✕/跳转才落成显式数组。 */
+      if (Array.isArray(saved.keepGroups)) prefs.keepGroups = saved.keepGroups.filter(x => typeof x === 'string')
     } catch { /* 坏数据用默认 */ }
     function savePrefs() {
       try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)) } catch { /* 隐私模式丢就丢 */ }
@@ -105,6 +107,9 @@ window.__ModuleLoader__.load({
       popHead: '点名称跳转 · ✕ 收起',
       hideTitle: '收起该 tab（从保留名单移除，可再从浮层跳回）',
       hideAria: '收起 {name}',
+      groupHead: '分组（点名称跳转 · ✕ 整组收起）',
+      groupHideTitle: '收起整个分组（可从浮层跳回）',
+      groupHideAria: '收起分组 {name}',
       collapseAll: '收起全部（恢复默认保留）',
       collapseAllTitle: '从保留名单移除 {n} 个跳转过的 tab，恢复默认收纳',
       panelToggle: '插件开关 · 账号车道 · 会话清理',
@@ -146,6 +151,9 @@ window.__ModuleLoader__.load({
       popHead: 'Click name to jump · ✕ to collapse',
       hideTitle: 'Collapse this tab (remove from keep list; jump back anytime)',
       hideAria: 'Collapse {name}',
+      groupHead: 'Groups (click to jump · ✕ collapses the whole group)',
+      groupHideTitle: 'Collapse this whole group (jump back anytime)',
+      groupHideAria: 'Collapse group {name}',
       collapseAll: 'Collapse all (restore defaults)',
       collapseAllTitle: 'Remove {n} jumped-to tabs from the keep list and restore default tidy',
       panelToggle: 'Plugin switches · account lane · session cleanup',
@@ -461,17 +469,77 @@ window.__ModuleLoader__.load({
     }
 
     /* ── 4. tidy：nav 收纳（低频 tab 隐藏，保留名单可配）───────────────── */
-    /** tab id 从按钮 id 提取（上游稳定形态 ofm-tab-<id>）。 */
+    /* 2026-12-10 · OFM 3.x 把导航改成两层：
+         Row1 = 分组按钮（class ofm_navgroup、role=tab、无 id、data-pages="free,eac,workspace"）
+         Row2 = 该组的页签（id 由 ofm-tab-<id> 改名为 ofm-workspace-tab-<id>）
+       旧正则只认 ofm-tab-<id>，3.x 下一个都匹配不上 → 全部不收纳、全铺开
+       （用户实测「那么多新项目」）。现在两代都认，并按组给收纳单位。 */
+    function navOf(root) {
+      try { return root.querySelector('.ofm_nav') || root } catch { return root }
+    }
+    /** tab id：2.x = ofm-tab-<id>，3.x = ofm-workspace-tab-<id>。 */
     function tabIdOf(btn) {
-      const m = /ofm-tab-([a-z0-9_-]+)$/i.exec(btn.id || '')
+      const raw = btn.id || ''
+      let m = /ofm-tab-([a-z0-9_-]+)$/i.exec(raw)
+      if (!m) m = /ofm-workspace-tab-([a-z0-9_-]+)$/i.exec(raw)
       return m ? m[1] : null
+    }
+    /** 分组行（3.x）：以 data-pages（逗号分隔页签 id）为稳定 key。 */
+    function groupKeyOf(btn) {
+      const pages = (btn.getAttribute('data-pages') || '').trim()
+      return pages || null
+    }
+    function groupsOf(root) {
+      const out = []
+      try {
+        for (const btn of navOf(root).querySelectorAll('[role="tab"]')) {
+          const key = groupKeyOf(btn)
+          if (!key) continue
+          out.push({
+            key, btn,
+            pages: key.split(',').map(s => s.trim()).filter(Boolean),
+            label: (btn.textContent || '').replace(/\s+/g, ' ').trim(),
+          })
+        }
+      } catch { /* fail-open */ }
+      return out
+    }
+    /** 未显式设置时按页签派生分组保留名单（组内任一派生页在 keep 里就留该组）。 */
+    function derivedKeepGroups(root) {
+      const keep = Array.isArray(prefs.keepTabs) ? prefs.keepTabs : []
+      const groups = groupsOf(root)
+      let keepG = Array.isArray(prefs.keepGroups) ? prefs.keepGroups : groups.filter(g => g.pages.some(p => keep.includes(p))).map(g => g.key)
+      if (groups.length > 0 && !groups.some(g => keepG.includes(g.key))) keepG = [groups[0].key]
+      return keepG
     }
     function applyTidy(root) {
       try {
-        if (!prefs.tidy) { removeMoreButton(root); return }
+        if (!prefs.tidy) { unhideTidy(root); removeMoreButton(root); return }
+        const nav = navOf(root)
         const keep = Array.isArray(prefs.keepTabs) ? prefs.keepTabs : []
+        const groups = groupsOf(root)
+        const keepG = derivedKeepGroups(root)
         const hidden = []
-        for (const btn of root.querySelectorAll('[role="tab"]')) {
+        /* 第一层：分组行（3.x）；2.x 没有分组行，这段空转 */
+        for (const g of groups) {
+          const on = keepG.includes(g.key)
+          if (on) {
+            if (g.btn.dataset.ofmpHidden === 'tidy') { g.btn.style.display = ''; delete g.btn.dataset.ofmpHidden }
+          } else {
+            g.btn.style.display = 'none'
+            g.btn.dataset.ofmpHidden = 'tidy'
+            hidden.push(g.btn)
+          }
+        }
+        /* 当前所在分组被收起 → 跳到第一个保留分组，别把用户困在隐藏页 */
+        const activeG = groups.find(g => g.btn.getAttribute('aria-selected') === 'true')
+        if (activeG && activeG.btn.style.display === 'none') {
+          const next = groups.find(g => g.key === keepG[0])
+          if (next) { try { next.btn.click() } catch { /* React 未就绪 */ } }
+        }
+        /* 第二层：页签行 */
+        for (const btn of nav.querySelectorAll('[role="tab"]')) {
+          if (groupKeyOf(btn)) continue // 分组行上面已处理
           const id = tabIdOf(btn)
           if (!id || id === 'picks') continue // picks 归 ads 通道管
           if (btn.dataset.ofmpHidden === 'ad') continue
@@ -486,6 +554,14 @@ window.__ModuleLoader__.load({
         }
         ensureVisibleTab(root)
         syncMoreButton(root, hidden)
+      } catch { /* fail-open */ }
+    }
+    /** tidy 关掉时把两类被收的都放回来（含分组行）。 */
+    function unhideTidy(root) {
+      try {
+        for (const btn of navOf(root).querySelectorAll('[role="tab"]')) {
+          if (btn.dataset.ofmpHidden === 'tidy') { btn.style.display = ''; delete btn.dataset.ofmpHidden }
+        }
       } catch { /* fail-open */ }
     }
     /** 「更多 ▾」入口：被收 tab 的唯一界面出口（用户实测「藏的哪里打开根本
@@ -542,11 +618,12 @@ window.__ModuleLoader__.load({
         /* v3.4：列全部 tab（不只被藏的）——跳转过的 tab 已进保留名单并显示，
            旧版浮层只列 hidden 的，跳过就「从浮层消失、再也收不回」（用户实测
            「折叠的东西展开了就没法关闭，上面的目录」）。 */
-        const tabs = [...root.querySelectorAll('[role="tab"]')].filter(b => {
+        const tabs = [...navOf(root).querySelectorAll('[role="tab"]')].filter(b => {
           const id = tabIdOf(b)
           return b.isConnected && id && id !== 'picks' && b.dataset.ofmpHidden !== 'ad'
         })
-        if (tabs.length === 0) return
+        const groups = groupsOf(root)
+        if (tabs.length === 0 && groups.length === 0) return
         const keep = Array.isArray(prefs.keepTabs) ? prefs.keepTabs : []
         morePop = document.createElement('div')
         morePop.className = 'ofmp-morepop'
@@ -576,6 +653,57 @@ window.__ModuleLoader__.load({
         })
         panelBox.appendChild(panelToggle)
         morePop.appendChild(panelBox)
+        /* 3.x 分组收纳：先列「分组」行——点名称=跳到该组并保留，✕=整组收起。
+           只有一组时不显示（没有收纳余地，避免多一层噪音）。 */
+        if (groups.length > 1) {
+          const ghead = document.createElement('div')
+          ghead.className = 'ofmp-pop-head'
+          ghead.textContent = t('groupHead')
+          morePop.appendChild(ghead)
+          for (const g of groups) {
+            const keepG = derivedKeepGroups(root)
+            const gRow = document.createElement('div')
+            gRow.className = 'ofmp-row'
+            const gItem = document.createElement('button')
+            gItem.type = 'button'
+            gItem.textContent = (g.label || g.key).replace(/\d+$/, '').trim() || g.key
+            gItem.title = g.pages.join(' / ')
+            gItem.addEventListener('click', event => {
+              event.stopPropagation()
+              const cur = Array.isArray(prefs.keepGroups) ? prefs.keepGroups : keepG
+              if (!cur.includes(g.key)) { prefs.keepGroups = [...cur, g.key]; savePrefs() }
+              g.btn.style.display = ''
+              g.btn.click()
+              closeMorePop()
+              scheduleScan('group-jump')
+            })
+            gRow.appendChild(gItem)
+            const gHide = document.createElement('button')
+            gHide.type = 'button'
+            gHide.dataset.ofmpHide = '1'
+            gHide.textContent = '✕'
+            gHide.title = t('groupHideTitle')
+            gHide.setAttribute('aria-label', t('groupHideAria', { name: gItem.textContent }))
+            if (keepG.length <= 1) gHide.disabled = true // 最后一组不可收：全藏等于没有导航
+            gHide.addEventListener('click', event => {
+              event.stopPropagation()
+              const cur = Array.isArray(prefs.keepGroups) ? prefs.keepGroups : keepG
+              const next = cur.filter(x => x !== g.key)
+              if (next.length === 0) return
+              prefs.keepGroups = next
+              savePrefs()
+              applyTidy(root)
+              gHide.remove() // 就地反馈，浮层保持打开可连续收
+              scheduleScan('group-collapse')
+            })
+            gRow.appendChild(gHide)
+            morePop.appendChild(gRow)
+          }
+          const tHead = document.createElement('div')
+          tHead.className = 'ofmp-pop-head'
+          tHead.textContent = t('popHead')
+          morePop.appendChild(tHead)
+        }
         for (const tab of tabs) {
           const id = tabIdOf(tab)
           const row = document.createElement('div')
@@ -631,6 +759,7 @@ window.__ModuleLoader__.load({
           all.addEventListener('click', event => {
             event.stopPropagation()
             prefs.keepTabs = [...defKeep]
+            prefs.keepGroups = null // 分组也回到「按页签派生」默认态
             savePrefs()
             closeMorePop()
             applyTidy(root)
@@ -925,7 +1054,9 @@ window.__ModuleLoader__.load({
         const list = document.getElementById('ofmp-tablist')
         if (!list) return
         const roots = ofmRoots()
-        const tabs = roots.length ? [...roots[0].querySelectorAll('[role="tab"]')] : []
+        /* 只采 nav 里的 tab：3.x 页内还有自己的 tablist（engine 页的 tools/accounts），
+           全采会把它们也列进保留名单，勾了也没用。 */
+        const tabs = roots.length ? [...navOf(roots[0]).querySelectorAll('[role="tab"]')] : []
         const seen = new Set()
         const entries = []
         for (const b of tabs) {
